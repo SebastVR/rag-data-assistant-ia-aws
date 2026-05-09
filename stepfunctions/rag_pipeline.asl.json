@@ -1,0 +1,129 @@
+{
+  "Comment": "RAG pipeline from S3 upload to OpenSearch index",
+  "StartAt": "ChunkDocument",
+  "States": {
+    "ChunkDocument": {
+      "Type": "Task",
+      "Resource": "${chunker_lambda_arn}",
+      "Parameters": {
+        "bucket.$": "$.bucket",
+        "key.$": "$.key",
+        "document_id.$": "$.document_id"
+      },
+      "ResultPath": "$.chunk_result",
+      "Next": "GenerateEmbeddings",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "SaveFailedMetadata",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "GenerateEmbeddings": {
+      "Type": "Task",
+      "Resource": "${embedder_lambda_arn}",
+      "Parameters": {
+        "bucket.$": "$.chunk_result.chunked_bucket",
+        "key.$": "$.chunk_result.chunked_key",
+        "document_id.$": "$.document_id"
+      },
+      "ResultPath": "$.embedding_result",
+      "Next": "IndexToOpenSearch",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "SaveFailedMetadata",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "IndexToOpenSearch": {
+      "Type": "Task",
+      "Resource": "${indexer_lambda_arn}",
+      "Parameters": {
+        "embeddings_bucket.$": "$.embedding_result.embeddings_bucket",
+        "embeddings_key.$": "$.embedding_result.embeddings_key",
+        "document_id.$": "$.document_id"
+      },
+      "ResultPath": "$.index_result",
+      "Next": "SaveCompletedMetadata",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "SaveFailedMetadata",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "SaveCompletedMetadata": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${pipeline_metadata_table}",
+        "Item": {
+          "document_id": {"S.$": "$.document_id"},
+          "status": {"S": "completed"},
+          "raw_key": {"S.$": "$.key"},
+          "indexed_chunks": {"N.$": "States.Format('{}', $.index_result.indexed)"}
+        }
+      },
+      "Next": "PutSuccessMetric"
+    },
+    "PutSuccessMetric": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:cloudwatch:putMetricData",
+      "Parameters": {
+        "Namespace": "RAG/Pipeline",
+        "MetricData": [
+          {
+            "MetricName": "PipelineSuccess",
+            "Value": 1,
+            "Unit": "Count"
+          }
+        ]
+      },
+      "End": true
+    },
+    "SaveFailedMetadata": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${pipeline_metadata_table}",
+        "Item": {
+          "document_id": {"S.$": "$.document_id"},
+          "status": {"S": "failed"},
+          "raw_key": {"S.$": "$.key"},
+          "error": {"S.$": "States.JsonToString($.error)"}
+        }
+      },
+      "Next": "PutFailureMetric"
+    },
+    "PutFailureMetric": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:cloudwatch:putMetricData",
+      "Parameters": {
+        "Namespace": "RAG/Pipeline",
+        "MetricData": [
+          {
+            "MetricName": "PipelineFailure",
+            "Value": 1,
+            "Unit": "Count"
+          }
+        ]
+      },
+      "Next": "FailExecution"
+    },
+    "FailExecution": {
+      "Type": "Fail"
+    }
+  }
+}
